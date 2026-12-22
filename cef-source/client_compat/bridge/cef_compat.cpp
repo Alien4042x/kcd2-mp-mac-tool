@@ -150,11 +150,13 @@ bool hash_matches(const wchar_t *path) {
     CloseHandle(file);
     return okay && std::strcmp(hex, target::client_sha) == 0;
 }
+enum class InstallBlock { none, clientCodeActive, stackUnverified, frameDeviceActive };
+
 class FrozenThreads {
     std::vector<HANDLE> handles_;
     size_t suspended_ = 0;
 public:
-    DWORD freeze(unsigned char *base) {
+    DWORD freeze(unsigned char *base, InstallBlock &block) {
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snapshot == INVALID_HANDLE_VALUE) return GetLastError();
         THREADENTRY32 entry = {}; entry.dwSize = sizeof(entry);
@@ -172,16 +174,25 @@ public:
             ++suspended_;
             CONTEXT context = {}; context.ContextFlags = CONTEXT_CONTROL;
             if (!GetThreadContext(thread, &context)) return GetLastError();
-            if (compat::ip_in_candidate(context.Rip, base)) return ERROR_BUSY;
+            if (compat::ip_in_candidate(context.Rip, base)) {
+                block = InstallBlock::clientCodeActive;
+                return ERROR_BUSY;
+            }
             // Refuse a caller inside a candidate too, e.g. CreateDevice has
             // entered a system DLL while its frame-open caller remains active.
             MEMORY_BASIC_INFORMATION stack = {};
             if (!VirtualQuery(reinterpret_cast<void *>(context.Rsp), &stack, sizeof(stack)) ||
-                stack.State != MEM_COMMIT || (stack.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return ERROR_BUSY;
+                stack.State != MEM_COMMIT || (stack.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                block = InstallBlock::stackUnverified;
+                return ERROR_BUSY;
+            }
             auto end = std::min(uintptr_t(stack.BaseAddress) + stack.RegionSize, uintptr_t(context.Rsp) + 65536);
             for (auto p = uintptr_t(context.Rsp); p + sizeof(uintptr_t) <= end; p += sizeof(uintptr_t)) {
                 uintptr_t value = 0; std::memcpy(&value, reinterpret_cast<void *>(p), sizeof(value));
-                if (compat::ip_in_candidate(value, base)) return ERROR_BUSY;
+                if (compat::ip_in_candidate(value, base)) {
+                    block = InstallBlock::clientCodeActive;
+                    return ERROR_BUSY;
+                }
             }
         }
         return 0;
@@ -202,7 +213,8 @@ BOOL flush_code(unsigned char *base) {
 #endif
     return FlushInstructionCache(GetCurrentProcess(), base, target::image_size);
 }
-DWORD apply_patch_set(unsigned char *base, const compat::PatchBytes &patches, bool *remaining = nullptr) {
+DWORD apply_patch_set(unsigned char *base, const compat::PatchBytes &patches, bool *remaining,
+                      InstallBlock &block) {
     if (remaining) *remaining = false;
     // Capture page protections before changing ANY page. Several entries can
     // share a page, so a later query must not mistake our RWX for the original.
@@ -215,9 +227,12 @@ DWORD apply_patch_set(unsigned char *base, const compat::PatchBytes &patches, bo
         original[i] = page.Protect;
     }
     FrozenThreads frozen;
-    DWORD result = frozen.freeze(base);
+    DWORD result = frozen.freeze(base, block);
     if (result) return result;
-    if (*reinterpret_cast<void **>(base + target::frame_device)) return ERROR_BUSY;
+    if (*reinterpret_cast<void **>(base + target::frame_device)) {
+        block = InstallBlock::frameDeviceActive;
+        return ERROR_BUSY;
+    }
     bool already = false;
     result = compat::validate_image(base, target::image_size, patches, already);
     if (result || already) { if (remaining) *remaining = already; return result; }
@@ -276,14 +291,39 @@ DWORD initialize() {
     if (already) return active ? ERROR_SUCCESS : ERROR_INVALID_DATA;
     if (active) return ERROR_INVALID_DATA;
     // Must install before CEF startup. A late attach refuses cleanly.
-    if (GetModuleHandleW(L"libcef.dll")) return ERROR_BUSY;
+    if (GetModuleHandleW(L"libcef.dll")) {
+        log_line("startup blocked: CEF is already loaded", ERROR_BUSY);
+        return ERROR_BUSY;
+    }
     // Entry jumps must never outlive their destination DLL.
     HMODULE pinned = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         reinterpret_cast<LPCWSTR>(&initialize), &pinned)) return GetLastError();
-    client = base;
     bool remaining = false;
-    result = apply_patch_set(base, patches, &remaining);
+    InstallBlock block = InstallBlock::none;
+    constexpr unsigned maxAttempts = 5;
+    for (unsigned attempt = 1; ; ++attempt) {
+        block = InstallBlock::none;
+        client = base;
+        result = apply_patch_set(base, patches, &remaining, block);
+        if (block != InstallBlock::clientCodeActive || attempt == maxAttempts) break;
+
+        // The rejected attempt changed no code and resumed all threads.
+        // Give the active caller a chance to leave before repeating the guard.
+        client = nullptr;
+        if (attempt == 1) log_line("startup waiting for active client code", ERROR_BUSY);
+        Sleep(25);
+        if (GetModuleHandleW(L"libcef.dll")) {
+            log_line("startup blocked: CEF loaded between attempts", ERROR_BUSY);
+            return ERROR_BUSY;
+        }
+    }
+    switch (block) {
+        case InstallBlock::clientCodeActive: log_line("startup blocked: client code stayed active", result); break;
+        case InstallBlock::stackUnverified: log_line("startup blocked: thread stack could not be verified", result); break;
+        case InstallBlock::frameDeviceActive: log_line("startup blocked: frame device is already active", result); break;
+        case InstallBlock::none: break;
+    }
     if (!result) { active = true; retain_native_loading(); }
     else if (remaining) {
         // Keep callback context alive if the OS could not complete rollback.
