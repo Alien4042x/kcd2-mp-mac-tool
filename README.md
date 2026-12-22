@@ -1,6 +1,6 @@
 # KCD2MP Mac
 
-An unofficial macOS launcher for [KCD:MP](https://kcd-mp.com/), the multiplayer mod for Kingdom Come: Deliverance II. It uses your running Windows Steam session and the official KCD:MP launcher. You need your own Steam copy of KCD2. The game and multiplayer client are not included.
+An unofficial macOS launcher for [KCD:MP](https://kcd-mp.com/), the multiplayer mod for Kingdom Come: Deliverance II. The Mac launcher supports ARM64. It uses your running Windows Steam session and the official KCD:MP launcher. You need your own Steam copy of KCD2. The game and multiplayer client are not included.
 
 ## The 0.50 rebuild
 
