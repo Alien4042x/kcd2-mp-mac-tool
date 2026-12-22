@@ -97,6 +97,26 @@ struct PlacementTests {
             try requireFailure { _ = try LoaderPlacement(directory: other, loader: loader, expectedHash: digest, lease: lease) }
             precondition(!FileManager.default.fileExists(atPath: other.appendingPathComponent("WebView2Loader.dll").path))
         }
+        try fixture { directory, loader, digest in
+            let system = directory.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+            try requireFailure { _ = try wineSystemDirectory(prefix: directory) }
+            try FileManager.default.createDirectory(at: system, withIntermediateDirectories: true)
+            let validated = try wineSystemDirectory(prefix: directory)
+            let placement = try LoaderPlacement(directory: validated, loader: loader, expectedHash: digest,
+                                                stateDirectory: directory)
+            precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("WebView2Loader.dll").path))
+            try check(try fileSHA256(system.appendingPathComponent("WebView2Loader.dll")) == digest)
+            try requireFailure { _ = try LauncherFolderLease(directory: directory) }
+            try check(try placement.cleanup())
+            try check(try !placement.cleanup())
+            try check(try FileManager.default.contentsOfDirectory(atPath: system.path).isEmpty)
+        }
+        try fixture { directory, _, _ in
+            let system = directory.appendingPathComponent("drive_c/windows/system32")
+            try FileManager.default.createDirectory(at: system.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: system, withDestinationURL: scratch)
+            try requireFailure { _ = try wineSystemDirectory(prefix: directory) }
+        }
         print("Loader placement checks passed: \(cases) cases, including lock contention, failed init, replacement and interrupted-session recovery")
     }
 }

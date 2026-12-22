@@ -32,6 +32,16 @@ final class LauncherFolderLease {
     }
 }
 
+func wineSystemDirectory(prefix: URL) throws -> URL {
+    let bottle = prefix.standardizedFileURL.resolvingSymlinksInPath()
+    let directory = bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+    guard directory.path == directory.resolvingSymlinksInPath().path,
+          (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+        throw PlacementError.message("Could not verify the System32 directory in the selected Wine bottle.")
+    }
+    return directory
+}
+
 // Own only the DLL created by this app. Existing or replaced files are preserved.
 final class LoaderPlacement {
     private struct Receipt: Codable {
@@ -39,21 +49,23 @@ final class LoaderPlacement {
         let inode: UInt64
         let device: Int32
     }
-    private let target: URL
+    let target: URL
     private let receiptURL: URL
     private let lease: LauncherFolderLease
     private var receipt: Receipt?
 
-    init(directory: URL, loader: URL, expectedHash: String, lease: LauncherFolderLease? = nil) throws {
+    init(directory: URL, loader: URL, expectedHash: String, lease: LauncherFolderLease? = nil,
+         stateDirectory: URL? = nil) throws {
+        let state = (stateDirectory ?? directory).standardizedFileURL.resolvingSymlinksInPath()
         target = directory.appendingPathComponent("WebView2Loader.dll")
-        receiptURL = directory.appendingPathComponent(".kcd2mp-webview-loader.json")
+        receiptURL = state.appendingPathComponent(".kcd2mp-webview-loader.json")
         if let lease {
-            guard lease.directory == directory.standardizedFileURL.resolvingSymlinksInPath() else {
+            guard lease.directory == state else {
                 throw PlacementError.message("The multiplayer folder lock belongs to another directory.")
             }
             self.lease = lease
         } else {
-            self.lease = try LauncherFolderLease(directory: directory)
+            self.lease = try LauncherFolderLease(directory: state)
         }
         let data = try Data(contentsOf: loader)
         guard data.starts(with: [0x4d, 0x5a]), try fileSHA256(loader) == expectedHash else {
@@ -64,8 +76,10 @@ final class LoaderPlacement {
             try removeOwned(previous)
             try FileManager.default.removeItem(at: receiptURL)
         }
-        let fd = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else { throw PlacementError.message("A WebView2Loader.dll already exists here. It has been left unchanged.") }
+        let staged = state.appendingPathComponent(".kcd2mp-webview-loader-\(UUID().uuidString).staging")
+        let fd = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw PlacementError.message("Cannot prepare the temporary WebKit bridge.") }
+        defer { try? FileManager.default.removeItem(at: staged) }
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var identity = stat()
         guard fstat(fd, &identity) == 0 else {
@@ -73,21 +87,21 @@ final class LoaderPlacement {
             throw PlacementError.message("Cannot identify the temporary WebKit bridge.")
         }
         let owned = Receipt(sha256: expectedHash, inode: identity.st_ino, device: identity.st_dev)
-        do {
-            try output.write(contentsOf: data)
-            try output.synchronize()
-            try output.close()
-            guard try fileSHA256(target) == expectedHash else { throw PlacementError.message("Temporary bridge verification failed.") }
-            try JSONEncoder().encode(owned).write(to: receiptURL, options: .atomic)
-            receipt = owned
-        } catch {
-            // A partial write still belongs to this exact inode.
-            var current = stat()
-            if lstat(target.path, &current) == 0 && current.st_ino == owned.inode && current.st_dev == owned.device {
-                try? FileManager.default.removeItem(at: target)
+        try output.write(contentsOf: data)
+        try output.synchronize()
+        try output.close()
+        guard try fileSHA256(staged) == expectedHash else { throw PlacementError.message("Temporary bridge verification failed.") }
+        // Record ownership before publishing the DLL. link never replaces an existing file.
+        try JSONEncoder().encode(owned).write(to: receiptURL, options: .atomic)
+        guard link(staged.path, target.path) == 0 else {
+            let failure = errno
+            try FileManager.default.removeItem(at: receiptURL)
+            if failure == EEXIST {
+                throw PlacementError.message("A WebView2Loader.dll already exists here. It has been left unchanged.")
             }
-            throw error
+            throw PlacementError.message("Cannot publish the temporary WebKit bridge.")
         }
+        receipt = owned
     }
 
     private func removeOwned(_ owned: Receipt) throws {
@@ -103,14 +117,16 @@ final class LoaderPlacement {
         try FileManager.default.removeItem(at: target)
     }
 
-    func cleanup() throws {
-        guard let owned = receipt else { return }
+    @discardableResult
+    func cleanup() throws -> Bool {
+        guard let owned = receipt else { return false }
         try removeOwned(owned)
         try FileManager.default.removeItem(at: receiptURL)
         receipt = nil
+        return true
     }
 
     deinit {
-        try? cleanup()
+        _ = try? cleanup()
     }
 }

@@ -152,6 +152,42 @@ func readyMarkerComplete(_ data: Data) throws -> Bool {
     return false
 }
 
+private enum LauncherPageRequest {
+    case forward
+    case join([String: Any])
+    case update([String: Any])
+
+    init(_ data: String) {
+        guard let rpc = (try? JSONSerialization.jsonObject(with: Data(data.utf8))) as? [String: Any] else {
+            self = .forward
+            return
+        }
+        switch rpc["method"] as? String {
+        case "KcdMp_connect": self = .join(rpc)
+        case "KcdMp_update_apply": self = .update(rpc)
+        default: self = .forward
+        }
+    }
+}
+
+private func usesHederaARMGraphics(_ steam: [String: String], wine: URL) -> Bool {
+    guard (steam["GRAPHICS_BACKEND"] ?? steam["ACTIVE_GRAPHICS_BACKEND"]) == "d3dmetal",
+          steam["WINE_X64_TRANSLATOR"] == "apple" else { return false }
+    let components = wine.resolvingSymlinksInPath().pathComponents
+    guard let app = components.lastIndex(where: { $0.hasSuffix(".app") }),
+          let id = Bundle(path: NSString.path(withComponents: Array(components[...app])))?.bundleIdentifier else {
+        return false
+    }
+    return id == "com.hedera" || id == "com.wineforge.hedera.preview"
+}
+
+private func hederaX64GameLoaded(_ log: String) -> Bool {
+    guard log.contains("-KcdMp_connect "),
+          let latestLoad = log.range(of: "Loading Game DLL ", options: .backwards) else { return false }
+    let tail = log[latestLoad.upperBound...]
+    return tail.hasPrefix("'WHGame'") && tail.contains("Game DLL is loaded")
+}
+
 final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     let configuration: BridgeConfiguration
     private let lock = NSLock()
@@ -171,12 +207,14 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var visible = false
     private var closing = false
     private var terminationSignals: [DispatchSourceSignal] = []
-    private var wineExecutable: URL?
+    private(set) var wineExecutable: URL?
     private var steamForChild: [String: String] = [:]
     private var cefWatcher: Process?
     private var cefReady: URL?
     private var joinPreparing = false
-    var managedPlacement: LoaderPlacement?
+    private var hederaModule: HederaGameModule?
+    private var hederaJoinStarted: Date?
+    var managedLauncher: PackagedLauncher?
 
     init(configuration: BridgeConfiguration) { self.configuration = configuration }
     func log(_ message: String) {
@@ -200,16 +238,35 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         }
         traceHandle = try createLog("native.log")
         childLog = try createLog("windows.log")
-        let loader = configuration.executable.deletingLastPathComponent().appendingPathComponent("WebView2Loader.dll")
+        let loader = managedLauncher?.placement.target
+            ?? configuration.executable.deletingLastPathComponent().appendingPathComponent("WebView2Loader.dll")
         guard FileManager.default.fileExists(atPath: loader.path) else { throw BridgeError.invalid("The target has no WebKit bridge loader") }
         let steam = try environmentForRunningSteam(launcherPath: configuration.steamLauncher.path)
         try verifyRunningWineServer(environment: steam)
         try verifyGameNotRunning(launcherPath: configuration.steamLauncher.path)
         guard let wine = steam["WINE"], FileManager.default.isExecutableFile(atPath: wine) else { throw BridgeError.invalid("Running Steam Wine executable is unavailable") }
-        wineExecutable = URL(fileURLWithPath: wine)
+        let wineURL = URL(fileURLWithPath: wine)
+        wineExecutable = wineURL
         steamForChild = ProcessInfo.processInfo.environment
         steamForChild.merge(steam) { _, steamValue in steamValue }
         steamForChild.removeValue(forKey: "WINELOADERNOEXEC")
+        if managedLauncher != nil {
+            let directory = configuration.steamLauncher.deletingLastPathComponent()
+            let hederaARM = usesHederaARMGraphics(steam, wine: wineURL)
+            if hederaARM || HederaGameModule.hasPendingRecovery(in: directory) {
+                let module = try HederaGameModule(directory: directory)
+                if try module.restore() { log("Restored the original ARM game module from a previous launch") }
+                if hederaARM {
+                    hederaModule = module
+                    let overrides = steamForChild["WINEDLLOVERRIDES"] ?? ""
+                    steamForChild["WINEDLLOVERRIDES"] = (overrides.isEmpty ? "" : overrides + ";") + "hedera-dxgi="
+                    if steamForChild["HEDERA_DXGI_SYSTEM_PATH"] == nil {
+                        steamForChild["HEDERA_DXGI_SYSTEM_PATH"] = "KingdomCome.exe"
+                    }
+                    log("Enabled x64 D3DMetal compatibility in the launcher environment")
+                }
+            }
+        }
         var random = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw BridgeError.invalid("Secure session token unavailable") }
         token = random.map { String(format: "%02x", $0) }.joined()
@@ -230,9 +287,7 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         }) == 0 else { throw BridgeError.invalid("Could not read loopback port") }
         let port = UInt16(bigEndian: address.sin_port)
         DispatchQueue.global(qos: .userInitiated).async { self.acceptConnection() }
-        var environment = ProcessInfo.processInfo.environment
-        environment.merge(steam) { _, steamValue in steamValue }
-        environment.removeValue(forKey: "WINELOADERNOEXEC")
+        var environment = steamForChild
         environment["KCDMP_WEBKIT_BRIDGE_ENABLED"] = "1"
         environment["KCDMP_WEBKIT_BRIDGE_PORT"] = String(port)
         environment["KCDMP_WEBKIT_BRIDGE_TOKEN"] = token
@@ -308,7 +363,18 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
                         setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
                         send(["op": "accepted", "protocol": 1])
                         log("Authenticated protocol 1")
-                        DispatchQueue.main.async { self.createWindow() }
+                        DispatchQueue.main.async {
+                            if let launcher = self.managedLauncher, launcher.removeLoaderAfterAuthentication {
+                                do {
+                                    try launcher.placement.cleanup()
+                                    self.log("Temporary WebKit bridge removed after loading")
+                                } catch {
+                                    self.fail("WebKit bridge cleanup failed: \(error.localizedDescription)")
+                                    return
+                                }
+                            }
+                            self.createWindow()
+                        }
                     } else {
                         guard op != "hello" else { throw BridgeError.invalid("Repeated handshake") }
                         DispatchQueue.main.async { self.handle(object) }
@@ -421,15 +487,22 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
               body["op"] as? String == "message", let data = body["data"] as? String else {
             fail("Invalid JavaScript bridge message"); return
         }
-        if let bytes = data.data(using: .utf8),
-           let rpc = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-           rpc["method"] as? String == "KcdMp_connect" {
+        switch LauncherPageRequest(data) {
+        case .update(let rpc):
+            // The Windows UI updater restarts its process and can replace the
+            // files this Mac build verified. Startup owns the version check.
+            log("Blocked an update that would restart the Windows launcher")
+            rejectRPC(rpc, message: "Install the matching KCD2MP Mac build from GitHub Releases. Open it with Windows Steam running to update the multiplayer files.")
+        case .join(let rpc):
             guard configuration.allowJoin else {
                 log("Join blocked by explicit view-only test mode")
                 rejectRPC(rpc, message: "Join is disabled for this display test")
                 return
             }
-            guard !joinPreparing else { rejectRPC(rpc, message: "A connection is already being prepared"); return }
+            guard !joinPreparing && hederaJoinStarted == nil else {
+                rejectRPC(rpc, message: "A connection is already being prepared")
+                return
+            }
             do { try verifyGameNotRunning(launcherPath: configuration.steamLauncher.path) }
             catch { rejectRPC(rpc, message: error.localizedDescription); return }
             joinPreparing = true
@@ -437,7 +510,20 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
                 self.prepareCEF { result in
                     self.joinPreparing = false
                     switch result {
-                    case .success: self.send(["op": "message", "data": data])
+                    case .success:
+                        do {
+                            if let module = self.hederaModule, try module.begin() {
+                                let started = Date()
+                                self.hederaJoinStarted = started
+                                self.log("Selected the x64 game module for this Join")
+                                self.watchHederaModule(started: started)
+                            }
+                            self.send(["op": "message", "data": data])
+                        } catch {
+                            do { try self.restoreHederaModule() }
+                            catch { self.log("ARM game module cleanup failed: \(error.localizedDescription)") }
+                            self.rejectRPC(rpc, message: error.localizedDescription)
+                        }
                     case .failure(let error): self.log("CEF preflight failed: \(error)"); self.rejectRPC(rpc, message: error.localizedDescription)
                     }
                 }
@@ -448,15 +534,36 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
                     proceed()
                 } }
             } else { proceed() }
-            return
+        case .forward:
+            send(["op": "message", "data": data])
         }
-        send(["op": "message", "data": data])
     }
     private func rejectRPC(_ rpc: [String: Any], message: String) {
         guard let id = rpc["id"] as? String,
               let encoded = try? JSONSerialization.data(withJSONObject: [id, message]),
               let array = String(data: encoded, encoding: .utf8) else { return }
         webView?.evaluateJavaScript("(()=>{const a=\(array);window.__webview__.onReply(a[0],1,JSON.stringify(a[1]));})()", completionHandler: nil)
+    }
+    private func watchHederaModule(started: Date) {
+        guard hederaJoinStarted == started else { return }
+        let logPath = configuration.steamLauncher.deletingLastPathComponent().appendingPathComponent("kcd_launcher.log")
+        let modified = try? logPath.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let loaded = modified.map { $0 >= started } == true &&
+            (try? String(contentsOf: logPath, encoding: .utf8)).map(hederaX64GameLoaded) == true
+        if loaded || Date().timeIntervalSince(started) >= 120 {
+            if loaded { log("Verified the game loaded WHGame.dll for multiplayer") }
+            else { log("Timed out waiting for the x64 multiplayer game module") }
+            do { try restoreHederaModule() }
+            catch { log("ARM game module cleanup failed: \(error.localizedDescription)") }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.watchHederaModule(started: started)
+        }
+    }
+    private func restoreHederaModule() throws {
+        if try hederaModule?.restore() == true { log("Restored the original ARM game module") }
+        hederaJoinStarted = nil
     }
     private func readCEFReady(_ path: URL) throws -> Bool {
         do { return try readyMarkerComplete(Data(contentsOf: path)) }
@@ -547,7 +654,7 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private func fail(_ message: String) {
         if lastError == nil {
             lastError = message; log(message)
-            if managedPlacement != nil && !closing {
+            if managedLauncher != nil && !closing {
                 let alert = NSAlert()
                 alert.messageText = "KCD2MP Mac"
                 alert.informativeText = message + "\n\nLog: " + configuration.logDirectory.path
@@ -587,10 +694,14 @@ final class BridgeHost: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         }
         if let ready = cefReady { try? FileManager.default.removeItem(at: ready) }
         var finalStatus = status
-        if let placement = managedPlacement {
-            do { try placement.cleanup(); log("Temporary WebKit bridge removed") }
+        do { try restoreHederaModule() }
+        catch { log("ARM game module cleanup failed: \(error.localizedDescription)"); finalStatus = 1 }
+        if let placement = managedLauncher?.placement {
+            do {
+                if try placement.cleanup() { log("Temporary WebKit bridge removed") }
+            }
             catch { log("WebKit bridge cleanup failed: \(error.localizedDescription)"); finalStatus = 1 }
-            managedPlacement = nil
+            managedLauncher = nil
         }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "bridge")
         log("Native helper stopped: \(finalStatus)")
@@ -604,6 +715,11 @@ struct NativeBridgeMain {
     static func main() {
         do {
             if CommandLine.arguments == [CommandLine.arguments[0], "--self-test"] {
+                guard hederaX64GameLoaded("-KcdMp_connect example\nLoading Game DLL 'WHGame'\nGame DLL is loaded"),
+                      !hederaX64GameLoaded("-KcdMp_connect example\nLoading Game DLL 'WHGameArm'\nGame DLL is loaded"),
+                      !hederaX64GameLoaded("Loading Game DLL 'WHGame'\nGame DLL is loaded") else {
+                    throw BridgeError.invalid("Invalid x64 multiplayer game module classifier")
+                }
                 let sample = try FrameDecoder.encode(["op": "test", "value": "čeština \" ☃"])
                 var decoder = FrameDecoder(); var frames: [Data] = []
                 for byte in sample { frames += try decoder.feed(Data([byte])) }
@@ -629,6 +745,12 @@ struct NativeBridgeMain {
                 for invalid: [String: Any] in [[:], ["op":"hello", "protocol":1, "token":token], ["op":"hello","protocol":1,"token":token,"pid":0], ["op":"hello","protocol":2,"token":token,"pid":1], ["op":"hello","protocol":1,"token":"wrong","pid":1], ["op":"hello","protocol":NSNull(),"token":token,"pid":1], ["op":"hello","protocol":true,"token":token,"pid":true]] {
                     guard !validHandshake(invalid, token: token) else { throw BridgeError.invalid("Invalid handshake accepted") }
                 }
+                guard case .update(let request) = LauncherPageRequest(#"{"id":"delta-1","method":"KcdMp_update_apply","params":[]}"#),
+                      request["id"] as? String == "delta-1",
+                      case .forward = LauncherPageRequest(#"{"id":"delta-2","method":"KcdMp_update_check","params":[true]}"#),
+                      case .join = LauncherPageRequest(#"{"id":"delta-3","method":"KcdMp_connect","params":[]}"#) else {
+                    throw BridgeError.invalid("Invalid launcher update or Join routing")
+                }
                 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("kcdmp-webkit-selftest-" + UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: scratch) }
                 let steam = scratch.appendingPathComponent("bottle/drive_c/game/KcdMp_launcher.exe")
@@ -647,7 +769,7 @@ struct NativeBridgeMain {
                     do { _ = try config.localURL(invalid); throw BridgeError.invalid("Invalid page accepted") }
                     catch BridgeError.invalid(let reason) where reason != "Invalid page accepted" { }
                 }
-                print("Self-tests passed: partial/Unicode frames, malformed lengths/EOF, session authentication and restricted Wine paths")
+                print("Self-tests passed: transport, session authentication, launcher update routing and restricted Wine paths")
                 return
             }
             let app = NSApplication.shared

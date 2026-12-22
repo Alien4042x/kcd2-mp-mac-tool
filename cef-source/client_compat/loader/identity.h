@@ -83,6 +83,16 @@ static inline int target_amd64(HANDLE process) {
         USHORT machine = 0, native = 0;
         if (!wow2(process, &machine, &native)) { error(L"IsWow64Process2"); return 0; }
         if (machine == IMAGE_FILE_MACHINE_UNKNOWN && native == IMAGE_FILE_MACHINE_AMD64) return 1;
+        /* Wine's ARM64EC environment reports the same WOW64 pair for x64
+           and native ARM64. Require a positive AMD64 process classification. */
+        if (machine == IMAGE_FILE_MACHINE_UNKNOWN && native == IMAGE_FILE_MACHINE_ARM64) {
+            typedef BOOL (WINAPI *ProcessInfo)(HANDLE, PROCESS_INFORMATION_CLASS, void *, DWORD);
+            ProcessInfo query = (ProcessInfo)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation");
+            PROCESS_MACHINE_INFORMATION info = {0};
+            if (query && query(process, ProcessMachineTypeInfo, &info, sizeof(info)) &&
+                info.ProcessMachine == IMAGE_FILE_MACHINE_AMD64 && (info.MachineAttributes & UserEnabled))
+                return 1;
+        }
         fwprintf(stderr, L"loader: refused target architecture process=0x%04x native=0x%04x\n", machine, native);
         return 0;
     }

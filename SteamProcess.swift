@@ -109,6 +109,100 @@ private func wineExecutablePath(_ argument: String, prefix: String) -> String? {
     }
 }
 
+private func bottlePath(for path: String) -> String? {
+    guard let drive = path.range(of: "/drive_c/"), drive.lowerBound > path.startIndex else { return nil }
+    return URL(fileURLWithPath: String(path[..<drive.lowerBound])).standardizedFileURL.resolvingSymlinksInPath().path
+}
+
+struct WindowsSteamProcess {
+    let executable: URL
+    let bottle: String
+    let environment: [String: String]
+
+    init?(argument: String, environment: [String: String]) {
+        guard let path = wineExecutablePath(argument, prefix: environment["WINEPREFIX"] ?? ""),
+              let bottle = bottlePath(for: path) else { return nil }
+        let executable = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard executable.lastPathComponent.lowercased() == "steam.exe" else { return nil }
+        self.executable = executable
+        self.bottle = bottle
+        self.environment = environment
+    }
+
+    var belongsToBottle: Bool {
+        guard let prefix = environment["WINEPREFIX"], prefix.hasPrefix("/") else { return false }
+        return URL(fileURLWithPath: prefix).standardizedFileURL.resolvingSymlinksInPath().path == bottle
+            && bottlePath(for: executable.path) == bottle
+    }
+}
+
+func runningWindowsSteam() throws -> [WindowsSteamProcess] {
+    try processIDs(matching: "steam.exe").compactMap { pid in
+        guard let snapshot = processSnapshot(pid: pid), let argument = snapshot.arguments.first else { return nil }
+        return WindowsSteamProcess(argument: argument, environment: snapshot.environment)
+    }
+}
+
+private func steamMetadata(at path: URL) throws -> String? {
+    do { return try String(contentsOf: path, encoding: .utf8) }
+    catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
+}
+
+private func steamValues(_ text: String, key: String) -> [String] {
+    text.split(whereSeparator: \.isNewline).compactMap { line in
+        let fields = line.trimmingCharacters(in: .whitespaces).split(separator: "\"", omittingEmptySubsequences: false)
+        guard fields.count >= 5, fields[0].isEmpty, fields[1] == key else { return nil }
+        return String(fields[3])
+    }
+}
+
+private func steamGameLaunchers(steam: WindowsSteamProcess) throws -> [URL] {
+    let primary = steam.executable.deletingLastPathComponent().appendingPathComponent("steamapps")
+        .standardizedFileURL.resolvingSymlinksInPath()
+    guard bottlePath(for: primary.path) == steam.bottle else { return [] }
+    let folders = try steamMetadata(at: primary.appendingPathComponent("libraryfolders.vdf")) ?? ""
+    let extraLibraries = steamValues(folders, key: "path").compactMap { value -> URL? in
+        guard let path = wineExecutablePath(value.replacingOccurrences(of: "\\\\", with: "\\"), prefix: steam.bottle) else { return nil }
+        return URL(fileURLWithPath: path).appendingPathComponent("steamapps").standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    var launchers: [URL] = []
+    for steamapps in Set([primary] + extraLibraries) where bottlePath(for: steamapps.path) == steam.bottle {
+        guard let manifest = try steamMetadata(at: steamapps.appendingPathComponent("appmanifest_1771300.acf")),
+              steamValues(manifest, key: "appid") == ["1771300"],
+              let install = steamValues(manifest, key: "installdir").first, !install.isEmpty,
+              install != ".", install != "..", !install.contains("/"), !install.contains("\\") else { continue }
+        let libraries = try FileManager.default.contentsOfDirectory(at: steamapps, includingPropertiesForKeys: nil)
+        for common in libraries where common.lastPathComponent.lowercased() == "common" {
+            let bin = common.appendingPathComponent(install).appendingPathComponent("Bin/Win64MasterMasterSteamPGO")
+            let launcher = bin.appendingPathComponent("KcdMp_launcher.exe").standardizedFileURL.resolvingSymlinksInPath()
+            let game = bin.appendingPathComponent("KingdomCome.exe").standardizedFileURL.resolvingSymlinksInPath()
+            guard bottlePath(for: launcher.path) == steam.bottle, bottlePath(for: game.path) == steam.bottle,
+                  launcher.lastPathComponent == "KcdMp_launcher.exe",
+                  game.deletingLastPathComponent().path == launcher.deletingLastPathComponent().path,
+                  (try? launcher.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  (try? game.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            launchers.append(launcher)
+        }
+    }
+    return launchers
+}
+
+func steamLauncher(preferred: URL?, sessions: [WindowsSteamProcess]) throws -> URL? {
+    let active = sessions.filter(\.belongsToBottle)
+    if let preferred, active.isEmpty || active.contains(where: { $0.bottle == bottlePath(for: preferred.path) }) {
+        return preferred
+    }
+    guard !sessions.isEmpty else { throw SteamProcessError.notRunning }
+    guard !active.isEmpty else { throw SteamProcessError.missingEnvironment }
+    var scanned = Set<String>()
+    var candidates = Set<URL>()
+    for steam in active where scanned.insert(steam.executable.path).inserted {
+        candidates.formUnion(try steamGameLaunchers(steam: steam))
+    }
+    return candidates.count == 1 ? candidates.first : nil
+}
+
 private func steamGameLanguage(prefix: String) -> [String: String] {
     let manifest = URL(fileURLWithPath: prefix)
         .appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps/appmanifest_1771300.acf")
@@ -230,44 +324,34 @@ func verifyRunningWineServer(environment: [String: String]) throws {
 }
 
 func environmentForRunningSteam(launcherPath: String) throws -> [String: String] {
-    guard let bottleRange = launcherPath.range(of: "/drive_c/") else {
-        throw SteamProcessError.notRunning
-    }
-    let selectedBottle = URL(fileURLWithPath: String(launcherPath[..<bottleRange.lowerBound]))
-        .standardizedFileURL.resolvingSymlinksInPath().path
+    guard let selectedBottle = bottlePath(for: launcherPath) else { throw SteamProcessError.notRunning }
     let isCrossOver = FileManager.default.fileExists(atPath: selectedBottle + "/cxbottle.conf")
     var foundSteam = false
     var selectedEnvironment: [String: String]?
     var selectedIdentity: [String]?
-    for pid in try processIDs(matching: "steam.exe") {
-        guard let snapshot = processSnapshot(pid: pid),
-              let executable = snapshot.arguments.first,
-              URL(fileURLWithPath: executable).lastPathComponent.lowercased() == "steam.exe",
-              let steamBottleRange = executable.range(of: "/drive_c/"),
-              URL(fileURLWithPath: String(executable[..<steamBottleRange.lowerBound]))
-                  .standardizedFileURL.resolvingSymlinksInPath().path == selectedBottle
-        else { continue }
+    for steam in try runningWindowsSteam() where steam.bottle == selectedBottle {
         foundSteam = true
-        guard let prefix = snapshot.environment["WINEPREFIX"], !prefix.isEmpty,
-              URL(fileURLWithPath: prefix).standardizedFileURL.resolvingSymlinksInPath().path == selectedBottle else { continue }
+        guard steam.belongsToBottle, let prefix = steam.environment["WINEPREFIX"] else { continue }
+        var environment = steam.environment
         let server: String
         let identity: [String]
         if isCrossOver {
-            guard let bottleName = snapshot.environment["CX_BOTTLE"], !bottleName.isEmpty,
-                  let root = snapshot.environment["CX_ROOT"], root.hasPrefix("/"),
+            guard let bottleName = environment["CX_BOTTLE"], !bottleName.isEmpty,
+                  let root = environment["CX_ROOT"], root.hasPrefix("/"),
                   FileManager.default.isExecutableFile(atPath: root + "/bin/wine"),
-                  let runningServer = snapshot.environment["WINESERVER"] else { continue }
+                  let runningServer = environment["WINESERVER"] else { continue }
             server = runningServer
             identity = [prefix, root, bottleName, server]
         } else {
-            guard let wine = snapshot.environment["WINE"], wine.hasPrefix("/"),
+            guard let wine = environment["WINE"], wine.hasPrefix("/"),
                   FileManager.default.isExecutableFile(atPath: wine) else { continue }
-            server = snapshot.environment["WINESERVER"] ??
+            server = environment["WINESERVER"] ??
                 URL(fileURLWithPath: wine).deletingLastPathComponent().appendingPathComponent("wineserver").path
             identity = [prefix, wine, server]
         }
         guard server.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: server) else { continue }
-        var environment = snapshot.environment
+        // The socket number belongs to the Steam process and cannot be reused by our child.
+        environment.removeValue(forKey: "WINESERVERSOCKET")
         environment["WINESERVER"] = server
         environment.merge(steamGameLanguage(prefix: selectedBottle)) { _, gameValue in gameValue }
         if let selectedIdentity, selectedIdentity != identity { throw SteamProcessError.ambiguousSession }

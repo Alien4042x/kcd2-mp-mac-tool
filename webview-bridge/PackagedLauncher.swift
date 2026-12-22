@@ -5,14 +5,30 @@ import Darwin
 // File pickers and startup alerts need a finished NSApplication launch.
 final class PackagedAppDelegate: NSObject, NSApplicationDelegate {
     private var host: BridgeHost?
+    private var activeLauncher: URL?
     private var progressWindow: NSWindow?
     private var progressLabel: NSTextField?
     private let cancellation = UpdateCancellation()
     private var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        let appItem = NSMenuItem()
+        menu.addItem(appItem)
+        let appMenu = NSMenu(title: "KCD2MP Mac")
+        appItem.submenu = appMenu
+        let settings = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit KCD2MP Mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        NSApp.mainMenu = menu
+        start(notification)
+    }
+
+    private func start(_ notification: Notification) {
         do {
             guard let selection = try PackagedLauncher.select() else { NSApp.terminate(nil); return }
+            activeLauncher = selection.launcher
             showProgress()
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result {
@@ -25,21 +41,21 @@ final class PackagedAppDelegate: NSObject, NSApplicationDelegate {
                     self.progressWindow = nil
                     self.progressLabel = nil
                     if self.quitting {
-                        if case .success(let prepared) = result { try? prepared.placement.cleanup() }
+                        if case .success(let prepared) = result { _ = try? prepared.placement.cleanup() }
                         NSApp.reply(toApplicationShouldTerminate: true)
                         return
                     }
                     do {
                         let prepared = try result.get()
                         let host = BridgeHost(configuration: prepared.configuration)
-                        host.managedPlacement = prepared.placement
+                        host.managedLauncher = prepared
                         self.host = host
                         NSApp.delegate = host
                         host.applicationDidFinishLaunching(notification)
-                    } catch { self.present(error) }
+                    } catch { self.present(error, retry: notification) }
                 }
             }
-        } catch { present(error) }
+        } catch { present(error, retry: notification) }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -51,6 +67,22 @@ final class PackagedAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func cancelStartup() { NSApp.terminate(nil) }
+
+    @objc private func showSettings() {
+        let alert = NSAlert()
+        alert.messageText = "Settings"
+        let launcher = (activeLauncher ?? PackagedLauncher.savedLauncher)?.path ?? "Detected from Windows Steam at startup."
+        let wine = host?.wineExecutable?.path ?? "Detected from Windows Steam at startup."
+        alert.informativeText = "KCD:MP launcher\n\(launcher)\n\nWine runtime\n\(wine)\n\nPath changes take effect the next time you open KCD2MP Mac."
+        alert.addButton(withTitle: "Done")
+        alert.addButton(withTitle: "Choose Launcher…")
+        if alert.runModal() == .alertSecondButtonReturn { _ = changeLauncher() }
+    }
+
+    private func changeLauncher() -> Bool {
+        do { return try PackagedLauncher.chooseLauncher() != nil }
+        catch { NSAlert(error: error).runModal(); return false }
+    }
 
     private func showProgress() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 150),
@@ -74,12 +106,21 @@ final class PackagedAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func present(_ error: Error) {
+    private func present(_ error: Error, retry notification: Notification) {
         let alert = NSAlert()
         alert.messageText = "KCD2MP Mac"
         alert.informativeText = error.localizedDescription
-        alert.runModal()
-        exit(2)
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Choose Launcher…")
+        alert.addButton(withTitle: "Quit").keyEquivalent = "\u{1b}"
+        while true {
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn || (response == .alertSecondButtonReturn && changeLauncher()) {
+                DispatchQueue.main.async { self.start(notification) }
+                return
+            }
+            if response != .alertSecondButtonReturn { exit(2) }
+        }
     }
 }
 
@@ -94,11 +135,47 @@ struct PackagedLauncher {
     }
     let configuration: BridgeConfiguration
     let placement: LoaderPlacement
+    let removeLoaderAfterAuthentication: Bool
+    private let gameLease: LauncherFolderLease
 
     struct Selection {
         let resources: URL
         let target: Target
         let launcher: URL
+    }
+
+    private static let launcherPathKey = "KCDMPLauncherPath"
+
+    static var savedLauncher: URL? {
+        UserDefaults.standard.string(forKey: launcherPathKey).map {
+            URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)
+        }
+    }
+
+    static func validatedLauncher(_ path: URL) throws -> URL {
+        let launcher = path.standardizedFileURL.resolvingSymlinksInPath()
+        let game = launcher.deletingLastPathComponent()
+        guard launcher.lastPathComponent == "KcdMp_launcher.exe", launcher.path.contains("/drive_c/"),
+              FileManager.default.fileExists(atPath: launcher.path),
+              FileManager.default.fileExists(atPath: game.appendingPathComponent("KingdomCome.exe").path) else {
+            throw PlacementError.message("Select KcdMp_launcher.exe from the complete multiplayer ZIP beside KingdomCome.exe.")
+        }
+        return launcher
+    }
+
+    static func chooseLauncher() throws -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Choose KcdMp_launcher.exe"
+        panel.message = "Select KcdMp_launcher.exe beside KingdomCome.exe in your Windows Steam bottle."
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let folder = savedLauncher?.deletingLastPathComponent(), FileManager.default.fileExists(atPath: folder.path) {
+            panel.directoryURL = folder
+        }
+        guard panel.runModal() == .OK, let selected = panel.url else { return nil }
+        let launcher = try validatedLauncher(selected)
+        UserDefaults.standard.set(launcher.path, forKey: launcherPathKey)
+        return launcher
     }
 
     static func select() throws -> Selection? {
@@ -107,28 +184,9 @@ struct PackagedLauncher {
         guard target.client_sha256 == CEFClientTarget.sha256, target.client_version == CEFClientTarget.version else {
             throw PlacementError.message("The app contains mismatched client compatibility files.")
         }
-        let defaults = UserDefaults.standard
-        let saved = defaults.string(forKey: "KCDMPLauncherPath").map { ($0 as NSString).expandingTildeInPath }
-        let path: URL
-        if let saved, FileManager.default.fileExists(atPath: saved) {
-            path = URL(fileURLWithPath: saved)
-        } else {
-            let panel = NSOpenPanel()
-            panel.title = "Choose KcdMp_launcher.exe"
-            panel.message = "Select KcdMp_launcher.exe beside KingdomCome.exe in your Windows Steam bottle."
-            panel.canChooseDirectories = false
-            panel.allowsMultipleSelection = false
-            guard panel.runModal() == .OK, let selected = panel.url else { return nil }
-            path = selected
-        }
-        let launcher = path.standardizedFileURL.resolvingSymlinksInPath()
-        let game = launcher.deletingLastPathComponent()
-        guard launcher.lastPathComponent == "KcdMp_launcher.exe", launcher.path.contains("/drive_c/"),
-              FileManager.default.fileExists(atPath: game.appendingPathComponent("KingdomCome.exe").path) else {
-            defaults.removeObject(forKey: "KCDMPLauncherPath")
-            throw PlacementError.message("Select KcdMp_launcher.exe from the complete multiplayer ZIP beside KingdomCome.exe.")
-        }
-        defaults.set(launcher.path, forKey: "KCDMPLauncherPath")
+        let saved = savedLauncher.flatMap { try? validatedLauncher($0) }
+        let detected = try steamLauncher(preferred: saved, sessions: runningWindowsSteam())
+        guard let launcher = try detected ?? chooseLauncher() else { return nil }
         return Selection(resources: resources, target: target, launcher: launcher)
     }
 
@@ -187,7 +245,17 @@ struct PackagedLauncher {
                          "--cef-watcher", runtime.appendingPathComponent("kcdmp_compat_watcher.exe").path,
                          "--cef-client-sha256", target.client_sha256]
         let config = try BridgeConfiguration(arguments: arguments)
-        let placement = try LoaderPlacement(directory: game, loader: bridge, expectedHash: target.bridge_sha256, lease: lease)
-        return PackagedLauncher(configuration: config, placement: placement)
+        // Since 0.54 the official launcher looks up WebView2Loader in System32.
+        let usesSystem32 = target.client_version.compare("0.54.0", options: .numeric) != .orderedAscending
+        let placement: LoaderPlacement
+        if usesSystem32 {
+            let systemDirectory = try wineSystemDirectory(prefix: config.prefix)
+            placement = try LoaderPlacement(directory: systemDirectory, loader: bridge, expectedHash: target.bridge_sha256,
+                                            stateDirectory: config.prefix)
+        } else {
+            placement = try LoaderPlacement(directory: game, loader: bridge, expectedHash: target.bridge_sha256, lease: lease)
+        }
+        return PackagedLauncher(configuration: config, placement: placement,
+                                removeLoaderAfterAuthentication: usesSystem32, gameLease: lease)
     }
 }

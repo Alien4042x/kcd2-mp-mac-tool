@@ -13,6 +13,12 @@ xcrun swiftc -parse-as-library "$source_dir/webview-bridge/OfficialClientUpdater
 xcrun swiftc -parse-as-library "$source_dir/webview-bridge/LoaderPlacement.swift" "$source_dir/ci/test_loader_placement.swift" \
   -module-cache-path "$check_dir/module-cache" -o "$check_dir/loader-placement"
 "$check_dir/loader-placement"
+xcrun swiftc -parse-as-library "$source_dir/webview-bridge/HederaGameModule.swift" "$source_dir/ci/test_hedera_game_module.swift" \
+  -module-cache-path "$check_dir/module-cache" -o "$check_dir/hedera-game-module"
+"$check_dir/hedera-game-module"
+xcrun swiftc -parse-as-library "$source_dir/SteamProcess.swift" "$source_dir/ci/test_steam_launcher_discovery.swift" \
+  -module-cache-path "$check_dir/module-cache" -o "$check_dir/steam-launcher-discovery"
+"$check_dir/steam-launcher-discovery"
 xcrun swiftc "$source_dir/SavedServers.swift" "$source_dir/ci/test_saved_servers.swift" \
   -module-cache-path "$check_dir/module-cache" -o "$check_dir/saved-servers"
 "$check_dir/saved-servers"
